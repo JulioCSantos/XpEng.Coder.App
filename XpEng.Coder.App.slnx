@@ -4,6 +4,9 @@
     <File Path="BasicTemplates/README T4TemplatesContract.md" />
     <File Path="MainModelGraph.tt" />
   </Folder>
+  <Folder Name="/BasicTemplates/MAUI/">
+    <File Path="BasicTemplates/MAUI/ViewsProject.tt" />
+  </Folder>
   <Folder Name="/BasicTemplates/Shared/">
     <File Path="BasicTemplates/Shared/SolutionGraph.ttinclude" />
     <File Path="BasicTemplates/Shared/TargetFolders.ttinclude" />

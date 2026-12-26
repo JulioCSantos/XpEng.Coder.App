@@ -44,10 +44,12 @@
     //   {Infrastructure}/DI/IOverrideRegistrations.g.cs    replaces registrations deliberately
     //   {Infrastructure}/DI/ServiceLocator.g.cs            holds the built provider, with scoping for tests
     //   {Infrastructure}/DI/RegistrationScanner.g.cs       the scan itself
+    //   {Infrastructure}/DI/CompositionOptions.g.cs        how every container is built and checked
     //
     // And, into EVERY production project (test projects skipped):
     //
-    //   {Project}/DI/ServiceCollectionExtensions.g.cs      AddRegistrations, cascading into dependencies
+    //   {Project}/DI/ServiceCollectionExtensions.g.cs      AddRegistrations, cascading into dependencies,
+    //                                                      and factories for singletons with a non-public constructor
     //
     // Namespaces come from each project's RootNamespace (read from its .csproj, not inferred
     // from the folder name — the two can legitimately differ).
@@ -116,6 +118,7 @@
     WriteDiFile(infrastructureDiFolder, "IOverrideRegistrations.g.cs", BuildOverrideRegistrationsInterface(infrastructureProject), ref filesWritten);
     WriteDiFile(infrastructureDiFolder, "ServiceLocator.g.cs", BuildServiceLocator(infrastructureProject), ref filesWritten);
     WriteDiFile(infrastructureDiFolder, "RegistrationScanner.g.cs", BuildRegistrationScanner(infrastructureProject), ref filesWritten);
+    WriteCompositionOptions(infrastructureProject, infrastructureDiFolder, ref filesWritten);
     Log("");
 
     // ---- per-project entry point ----
@@ -151,7 +154,7 @@
     Log("Composition root:");
     Log("    var services = new ServiceCollection();");
     Log("    " + projects.First(p => p.Tier == 1).RootNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
-    Log("    " + infrastructureProject.RootNamespace + ".ServiceLocator.Initialize(services.BuildServiceProvider());");
+    Log("    " + infrastructureProject.RootNamespace + ".ServiceLocator.Initialize(services.BuildServiceProvider(" + infrastructureProject.RootNamespace + ".CompositionOptions.Validated));");
 
     FlushLog(solutionFilePath);
 
@@ -197,8 +200,9 @@
         sb.AppendLine("/// service type defaults to the class itself when not given.");
         sb.AppendLine("///");
         sb.AppendLine("/// The class needs a PUBLIC constructor — the scan activates it by reflection. A type");
-        sb.AppendLine("/// with an internal or protected constructor registers through a factory in a");
-        sb.AppendLine("/// hand-written ServiceCollectionExtensions.Manual.cs instead.");
+        sb.AppendLine("/// with an internal constructor registers through a factory instead: generated when it has");
+        sb.AppendLine("/// an Instance property over DesignTimeSingleton, hand-written in");
+        sb.AppendLine("/// ServiceCollectionExtensions.Manual.cs otherwise.");
         sb.AppendLine("///");
         sb.AppendLine("/// AllowMultiple, so one class can be resolvable under several interfaces.");
         sb.AppendLine("/// </summary>");
@@ -258,7 +262,8 @@
         sb.AppendLine("/// an add.");
         sb.AppendLine("///");
         sb.AppendLine("/// This is the mechanism for resolving a conflict between two independently generated");
-        sb.AppendLine("/// registrations, and the natural home for test substitutions.");
+        sb.AppendLine("/// registrations. A test substitutes with Replace after AddRegistrations instead: see");
+        sb.AppendLine("/// CoderFiles/README-DependencyInjection.md.");
         sb.AppendLine("///");
         sb.AppendLine("/// Use plain Add* calls; the scanner removes whatever the same service type was");
         sb.AppendLine("/// registered as before.");
@@ -510,7 +515,7 @@
         sb.AppendLine("    ///   written here is compiled code in this assembly, so it can reach an internal");
         sb.AppendLine("    ///   or protected constructor that reflection cannot:");
         sb.AppendLine("    ///");
-        sb.AppendLine("    ///       services.AddSingleton<MainViewModel>(_ => new MainViewModel());");
+        sb.AppendLine("    ///       services.AddSingleton<ReportCache>(_ => new ReportCache());");
         sb.AppendLine("    ///       services.AddDbContext<AppDbContext>(o => o.UseSqlServer(connectionString));");
         sb.AppendLine("    ///");
         sb.AppendLine("    ///   IAddRegistrations — you do NOT own the type and cannot decorate it: a");
@@ -518,15 +523,181 @@
         sb.AppendLine("    ///   interface in its own class under DI/; the scan finds every implementation, so");
         sb.AppendLine("    ///   any number can coexist. This is the one most easily missed.");
         sb.AppendLine("    ///");
-        sb.AppendLine("    /// To REPLACE a registration rather than add one — resolving a conflict, or");
-        sb.AppendLine("    /// substituting in a test — see IOverrideRegistrations. See also");
-        sb.AppendLine("    /// CoderFiles/README-DependencyInjection.md.");
+        sb.AppendLine("    /// To REPLACE a registration rather than add one, see IOverrideRegistrations. To");
+        sb.AppendLine("    /// substitute one in a test, see CoderFiles/README-DependencyInjection.md.");
         sb.AppendLine("    /// </summary>");
         sb.AppendLine("    static partial void AddManualRegistrations(IServiceCollection services) {");
         sb.AppendLine();
         sb.AppendLine("        // Example — delete or replace:");
         sb.AppendLine("        // services.AddSingleton<SomeType>(_ => new SomeType());");
         sb.AppendLine("    }");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    // ============================================================
+    // Singletons with a non-public constructor.
+    //
+    // A class that exposes itself as  static Instance => DesignTimeSingleton<T>.Resolve(...)
+    // must be registered, and the attribute scan cannot call an internal constructor. The
+    // registration follows from the constructor, so it is generated:
+    //
+    //   services.AddSingleton<T>(sp => new T(sp.GetRequiredService<TDependency>()));
+    //
+    // Nothing is guessed. A class is left to ServiceCollectionExtensions.Manual.cs, with a
+    // WARNING in the log, when its constructor or a parameter's type cannot be read for
+    // certain; and one that is already registered by hand is left where it is.
+    // ============================================================
+
+    private class SourceFile {
+        public string Path;
+        public string Code;        // without comments, so an example in a comment is never taken for code
+        public string Namespace;
+        public bool IsGenerated;
+    }
+
+    private Dictionary<string, List<SourceFile>> _sourceFiles;
+
+    private List<SourceFile> ReadSourceFiles(SolutionProject project) {
+        if (_sourceFiles == null) _sourceFiles = new Dictionary<string, List<SourceFile>>();
+        List<SourceFile> files;
+        if (_sourceFiles.TryGetValue(project.ProjectName, out files)) return files;
+
+        files = new List<SourceFile>();
+        foreach (string path in Directory.GetFiles(project.ProjectDirectory, "*.cs", SearchOption.AllDirectories).OrderBy(p => p)) {
+            string relative = path.Substring(project.ProjectDirectory.Length).Replace('\\', '/');
+            if (Regex.IsMatch(relative, "/(bin|obj)/", RegexOptions.IgnoreCase)) continue;
+
+            string code = WithoutComments(File.ReadAllText(path));
+            files.Add(new SourceFile {
+                Path = path,
+                Code = code,
+                Namespace = Regex.Match(code, @"\bnamespace\s+([\w.]+)").Groups[1].Value,
+                IsGenerated = path.EndsWith(".g.cs", StringComparison.OrdinalIgnoreCase)
+            });
+        }
+        _sourceFiles[project.ProjectName] = files;
+        return files;
+    }
+
+    /// Strings are matched first and kept, so the "//" inside "https://..." does not start a comment.
+    private string WithoutComments(string code) {
+        return Regex.Replace(code, @"(@""(?:[^""]|"""")*""|""(?:\\.|[^""\\\r\n])*""|'(?:\\.|[^'\\\r\n])+')|//[^\r\n]*|/\*.*?\*/",
+            m => m.Groups[1].Success ? m.Value : " ", RegexOptions.Singleline);
+    }
+
+    private List<string> BuildSingletonFactories(SolutionProject project) {
+        var factories = new List<string>();
+        var files = ReadSourceFiles(project);
+
+        foreach (var file in files) {
+            foreach (Match match in Regex.Matches(file.Code, @"\bDesignTimeSingleton\s*<\s*(\w+)\s*>\s*\.\s*Resolve\b")) {
+                string className = match.Groups[1].Value;
+                // Only the class's own Instance: another class may resolve it the same way.
+                if (!Regex.IsMatch(file.Code, @"\bclass\s+" + className + @"\b")) continue;
+
+                string factory = BuildSingletonFactory(project, files, file.Namespace, className);
+                if (factory != null && !factories.Contains(factory)) factories.Add(factory);
+            }
+        }
+        return factories;
+    }
+
+    private string BuildSingletonFactory(SolutionProject project, List<SourceFile> files, string classNamespace, string className) {
+        // The class may be partial, so its constructor can sit in another of its files.
+        var classFiles = files.Where(f => f.Namespace == classNamespace && Regex.IsMatch(f.Code, @"\bclass\s+" + className + @"\b")).ToList();
+
+        // [Register], or a public constructor: the attribute scan's work, not this.
+        if (classFiles.Any(f => Regex.IsMatch(f.Code, @"\[\s*Register\b[^\]]*\]\s*(?:\[[^\]]*\]\s*)*(?:\w+\s+)*class\s+" + className + @"\b"))) return null;
+
+        var constructors = classFiles
+            .SelectMany(f => Regex.Matches(f.Code, @"\b((?:(?:public|protected|internal|private)\s+)+)" + className + @"\s*\(([^()]*)\)").Cast<Match>())
+            .ToList();
+        if (constructors.Any(c => c.Groups[1].Value.Contains("public"))) return null;
+
+        string manual = files.Where(f => !f.IsGenerated)
+            .Where(f => Regex.IsMatch(f.Code, @"\bAdd(?:Singleton|Scoped|Transient)\s*<\s*(?:[\w.:]+\.)?" + className + @"\s*[,>]"))
+            .Select(f => System.IO.Path.GetFileName(f.Path)).FirstOrDefault();
+        if (manual != null) {
+            Log("    " + className + " is registered by hand in " + manual + " — left there");
+            return null;
+        }
+
+        // Internal or protected internal: what a factory in the same assembly can call.
+        var reachable = constructors
+            .Where(c => c.Groups[1].Value.Contains("internal")).ToList();
+        if (reachable.Count != 1) return LeaveToManual(className, reachable.Count == 0 ? "it has no internal constructor" : "it has several internal constructors");
+
+        var arguments = new List<string>();
+        foreach (string parameter in reachable[0].Groups[2].Value.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0)) {
+            var parts = Regex.Match(parameter, @"^([\w.]+)\s+@?\w+$");
+            if (!parts.Success) return LeaveToManual(className, "the parameter '" + parameter + "' is not a plain type and name");
+
+            string typeName = ResolveTypeName(project, parts.Groups[1].Value);
+            if (typeName == null) return LeaveToManual(className, "the type " + parts.Groups[1].Value + " was not found exactly once in this project and its dependencies");
+            arguments.Add("sp.GetRequiredService<" + typeName + ">()");
+        }
+
+        string name = classNamespace == project.RootNamespace ? className : "global::" + classNamespace + "." + className;
+        Log("    " + className + ": generated its registration from the constructor");
+        return "services.AddSingleton<" + name + ">(" + (arguments.Count == 0 ? "_" : "sp") + " => new " + name + "(" + string.Join(", ", arguments) + "));";
+    }
+
+    private string LeaveToManual(string className, string reason) {
+        Log("    WARNING: " + className + " was not registered, because " + reason + ". Register it in ServiceCollectionExtensions.Manual.cs.");
+        return null;
+    }
+
+    /// The fully qualified name of a type declared in this project or one it depends on, or null
+    /// when it is not declared there, or declared in more than one namespace.
+    private string ResolveTypeName(SolutionProject project, string typeName) {
+        var candidates = WithDependencies(project)
+            .SelectMany(ReadSourceFiles)
+            .SelectMany(f => Regex.Matches(f.Code, @"\b(?:class|interface|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\b(?!\s*<)").Cast<Match>()
+                .Select(m => f.Namespace + "." + m.Groups[1].Value))
+            .Distinct()
+            .Where(fullName => fullName == typeName || fullName.EndsWith("." + typeName))
+            .ToList();
+        return candidates.Count == 1 ? "global::" + candidates[0] : null;
+    }
+
+    private List<SolutionProject> WithDependencies(SolutionProject project) {
+        var found = new List<SolutionProject> { project };
+        for (int i = 0; i < found.Count; i++) {
+            foreach (var dependency in found[i].Dependencies) if (!found.Contains(dependency)) found.Add(dependency);
+        }
+        return found;
+    }
+
+    /// Generated unless the project already declares its own: two classes of one name would not compile.
+    private void WriteCompositionOptions(SolutionProject project, string folder, ref int counter) {
+        var own = ReadSourceFiles(project).FirstOrDefault(f => !f.IsGenerated && Regex.IsMatch(f.Code, @"\bclass\s+CompositionOptions\b"));
+        if (own != null) {
+            Log("    CompositionOptions is hand-written in " + MakeRelativePath(project.ProjectDirectory, own.Path) + " — left untouched");
+            return;
+        }
+        WriteDiFile(folder, "CompositionOptions.g.cs", BuildCompositionOptions(project), ref counter);
+    }
+
+    private string BuildCompositionOptions(SolutionProject project) {
+        var sb = new StringBuilder();
+        sb.Append(GeneratedBanner("How every container is built."));
+        sb.AppendLine("using Microsoft.Extensions.DependencyInjection;");
+        sb.AppendLine();
+        sb.AppendLine("namespace " + project.RootNamespace + ";");
+        sb.AppendLine();
+        sb.AppendLine("/// <summary>");
+        sb.AppendLine("/// How every container is built, in the application and in the tests, so a mistake one would find is found by both.");
+        sb.AppendLine("///");
+        sb.AppendLine("/// Building the container checks that each registered class can get its constructor's parameters, and that no singleton");
+        sb.AppendLine("/// holds a scoped service. It cannot look inside a factory (sp =&gt; new Thing(...)): a test that resolves every");
+        sb.AppendLine("/// registration runs those.");
+        sb.AppendLine("/// </summary>");
+        sb.AppendLine("public static class CompositionOptions {");
+        sb.AppendLine("    public const bool DefaultValidateOnBuild = true;");
+        sb.AppendLine("    public const bool DefaultValidateScopes = true;");
+        sb.AppendLine("");
+        sb.AppendLine("    public static ServiceProviderOptions Validated => new() { ValidateOnBuild = DefaultValidateOnBuild, ValidateScopes = DefaultValidateScopes };");
         sb.AppendLine("}");
         return sb.ToString();
     }
@@ -567,6 +738,15 @@
 
         sb.AppendLine("        " + scannerCall);
         sb.AppendLine();
+
+        var factories = BuildSingletonFactories(project);
+        if (factories.Count > 0) {
+            sb.AppendLine("        // Singletons with a non-public constructor. The attribute scan cannot call it, but a");
+            sb.AppendLine("        // factory compiled in this assembly can. Its arguments follow the constructor's parameters.");
+            foreach (string factory in factories) sb.AppendLine("        " + factory);
+            sb.AppendLine();
+        }
+
         sb.AppendLine("        // Hand-written registrations the attribute scan cannot express — a factory lambda,");
         sb.AppendLine("        // an internal constructor, a conditional lifetime. Implement in a separate file;");
         sb.AppendLine("        // if nothing implements it the call compiles away to nothing.");
@@ -701,8 +881,9 @@
         sb.AppendLine("```");
         sb.AppendLine("");
         sb.AppendLine("It does three things, in order: calls `AddRegistrations` on each project it directly");
-        sb.AppendLine("depends on, runs the registration scan over its own assembly, then calls");
-        sb.AppendLine("`AddManualRegistrations` — the hand-written seam.");
+        sb.AppendLine("depends on, runs the registration scan over its own assembly and registers its singletons");
+        sb.AppendLine("that have a non-public constructor, then calls `AddManualRegistrations` — the hand-written");
+        sb.AppendLine("seam.");
         sb.AppendLine("");
         sb.AppendLine("Because each project cascades into its direct dependencies, the composition root only");
         sb.AppendLine("calls the entry point. In a WPF application that is `App.xaml.cs`:");
@@ -714,7 +895,7 @@
         sb.AppendLine("    // and ServiceLocator holds the result for the life of the process.");
         sb.AppendLine("    var services = new ServiceCollection();");
         sb.AppendLine("    " + entryNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
-        sb.AppendLine("    " + infraNamespace + ".ServiceLocator.Initialize(services.BuildServiceProvider());");
+        sb.AppendLine("    " + infraNamespace + ".ServiceLocator.Initialize(services.BuildServiceProvider(" + infraNamespace + ".CompositionOptions.Validated));");
         sb.AppendLine("");
         sb.AppendLine("    // Nothing may resolve before Initialize has run — CurrentProvider throws until then.");
         sb.AppendLine("    var mainView = " + infraNamespace + ".ServiceLocator.CurrentProvider.GetRequiredService<MainView>();");
@@ -736,6 +917,11 @@
         sb.AppendLine("A console or service host differs only in what it resolves at the end; the three lines");
         sb.AppendLine("before that are the same.");
         sb.AppendLine("");
+        sb.AppendLine("`CompositionOptions.Validated` makes the container check itself as it is built: a missing");
+        sb.AppendLine("registration, or a singleton that holds a scoped service, fails at startup. Anything that");
+        sb.AppendLine("uses a scoped service, such as a `DbContext`, must then be resolved inside a scope");
+        sb.AppendLine("(`provider.CreateScope()`).");
+        sb.AppendLine("");
         sb.AppendLine("A project referenced by two others has `AddRegistrations` called twice. That is harmless:");
         sb.AppendLine("the scan detects identical repeats and collapses them.");
         sb.AppendLine("");
@@ -747,7 +933,7 @@
         sb.AppendLine("");
         sb.AppendLine("## Registering a type");
         sb.AppendLine("");
-        sb.AppendLine("Three mechanisms, chosen by who owns the type and whether reflection can construct it.");
+        sb.AppendLine("Four mechanisms, chosen by who owns the type and whether reflection can construct it.");
         sb.AppendLine("");
         sb.AppendLine("### `[Register]` — the default");
         sb.AppendLine("");
@@ -765,6 +951,26 @@
         sb.AppendLine("The public constructor matters: the scan activates types by reflection, which cannot reach");
         sb.AppendLine("an `internal` or `protected` constructor. A type with one needs the next mechanism.");
         sb.AppendLine("");
+        sb.AppendLine("### An `Instance` property — generated for you");
+        sb.AppendLine("");
+        sb.AppendLine("You own the type, its constructor is `internal` or `protected internal`, and it exposes");
+        sb.AppendLine("itself through `DesignTimeSingleton`:");
+        sb.AppendLine("");
+        sb.AppendLine("```csharp");
+        sb.AppendLine("public static MainViewModel Instance => DesignTimeSingleton<MainViewModel>.Resolve(() => new MainViewModel(MainModel.Instance));");
+        sb.AppendLine("protected internal MainViewModel(MainModel model) { MainModel = model; }");
+        sb.AppendLine("```");
+        sb.AppendLine("");
+        sb.AppendLine("DISetup reads the constructor and writes the registration into the project's");
+        sb.AppendLine("`DI/ServiceCollectionExtensions.g.cs`:");
+        sb.AppendLine("");
+        sb.AppendLine("```csharp");
+        sb.AppendLine("services.AddSingleton<MainViewModel>(sp => new MainViewModel(sp.GetRequiredService<MainModel>()));");
+        sb.AppendLine("```");
+        sb.AppendLine("");
+        sb.AppendLine("Run DISetup again after changing the constructor. A class already registered by hand is left");
+        sb.AppendLine("where it is, and one DISetup cannot read for certain is named as a WARNING in the log.");
+        sb.AppendLine("");
         sb.AppendLine("### `AddManualRegistrations` — you own it, reflection cannot build it");
         sb.AppendLine("");
         sb.AppendLine("In `{Project}/ServiceCollectionExtensions.Manual.cs`. A factory written there is compiled");
@@ -772,7 +978,7 @@
         sb.AppendLine("");
         sb.AppendLine("```csharp");
         sb.AppendLine("static partial void AddManualRegistrations(IServiceCollection services) {");
-        sb.AppendLine("    services.AddSingleton<MainViewModel>(_ => new MainViewModel());");
+        sb.AppendLine("    services.AddSingleton<ReportCache>(_ => new ReportCache());");
         sb.AppendLine("    services.AddDbContext<AppDbContext>(o => o.UseSqlServer(connectionString));");
         sb.AppendLine("}");
         sb.AppendLine("```");
@@ -807,12 +1013,12 @@
         sb.AppendLine("");
         sb.AppendLine("## Replacing a registration");
         sb.AppendLine("");
-        sb.AppendLine("The three above all *add*. Replacing is a separate concern, and has its own interface.");
+        sb.AppendLine("The four above all *add*. Replacing is a separate concern, and has its own interface.");
         sb.AppendLine("");
         sb.AppendLine("```csharp");
-        sb.AppendLine("public class TestSubstitutions : IOverrideRegistrations {");
+        sb.AppendLine("public class PreferredClock : IOverrideRegistrations {");
         sb.AppendLine("    public void ReplaceRegistrations(IServiceCollection services) {");
-        sb.AppendLine("        services.AddTransient<IClock, FixedClock>();");
+        sb.AppendLine("        services.AddSingleton<IClock, NetworkClock>();");
         sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine("```");
@@ -821,8 +1027,10 @@
         sb.AppendLine("are exempt from duplicate validation — replacing is the declared intent. Use plain `Add*`");
         sb.AppendLine("calls; the scanner removes whatever the same service type was registered as before.");
         sb.AppendLine("");
-        sb.AppendLine("Two uses: resolving a conflict between independently generated registrations, and");
-        sb.AppendLine("substituting behaviour in a test project.");
+        sb.AppendLine("Use it to resolve a conflict between independently generated registrations. It is not for");
+        sb.AppendLine("test substitutions: the scan runs only over projects whose `AddRegistrations` is called, and");
+        sb.AppendLine("tests call the application's, not their own. In a test project the class would silently do");
+        sb.AppendLine("nothing. See **Substituting a registration**, under Testing.");
         sb.AppendLine("");
         sb.AppendLine("### When registrations conflict");
         sb.AppendLine("");
@@ -909,7 +1117,7 @@
         sb.AppendLine("```csharp");
         sb.AppendLine("var services = new ServiceCollection();");
         sb.AppendLine("" + entryNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
-        sb.AppendLine("var provider = services.BuildServiceProvider();");
+        sb.AppendLine("var provider = services.BuildServiceProvider(CompositionOptions.Validated);");
         sb.AppendLine("");
         sb.AppendLine("var thing = provider.GetRequiredService<IThing>();");
         sb.AppendLine("```");
@@ -933,22 +1141,39 @@
         sb.AppendLine("");
         sb.AppendLine("### Substituting a registration");
         sb.AppendLine("");
-        sb.AppendLine("```csharp");
-        sb.AppendLine("var services = new ServiceCollection();");
-        sb.AppendLine("" + entryNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
-        sb.AppendLine("services.Replace(ServiceDescriptor.Transient<IClock, FixedClock>());");
-        sb.AppendLine("```");
-        sb.AppendLine("");
-        sb.AppendLine("`Replace` after `AddRegistrations`, not before: it matches on service type regardless of");
+        sb.AppendLine("Call `Replace` after `AddRegistrations`, not before: it matches on service type regardless of");
         sb.AppendLine("how the original was registered, so it supersedes even a factory registration. One");
         sb.AppendLine("statement rather than a remove followed by an add, so there is no stale descriptor to");
         sb.AppendLine("leave behind if the removal misses.");
         sb.AppendLine("");
         sb.AppendLine("`Microsoft.Extensions.DependencyInjection.Extensions` provides `Replace` and `RemoveAll`.");
         sb.AppendLine("");
-        sb.AppendLine("### Composing the pieces");
+        sb.AppendLine("Tests need different containers, so a substitution is made at the narrowest of three levels.");
+        sb.AppendLine("Each test states what it changes, which keeps tests independent and lets them run in parallel:");
         sb.AppendLine("");
-        sb.AppendLine("A base class layers suite-wide substitutions under per-test ones:");
+        sb.AppendLine("| Level | Where |");
+        sb.AppendLine("|---|---|");
+        sb.AppendLine("| Whole suite | a `Replace` inside `TestDIConfig.BuildProvider` |");
+        sb.AppendLine("| Folder or class | an override of `ConfigureServices` |");
+        sb.AppendLine("| One test | `RebuildProviderWithOverrides` |");
+        sb.AppendLine("");
+        sb.AppendLine("**1. Whole suite.** One method builds every test container, from the application's own");
+        sb.AppendLine("registrations:");
+        sb.AppendLine("");
+        sb.AppendLine("```csharp");
+        sb.AppendLine("public static class TestDIConfig {");
+        sb.AppendLine("    public static ServiceProvider BuildProvider(Action<IServiceCollection>? overrides = null) {");
+        sb.AppendLine("        var services = new ServiceCollection();");
+        sb.AppendLine("        " + entryNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
+        sb.AppendLine("        services.Replace(ServiceDescriptor.Transient<IClock, FixedClock>());");
+        sb.AppendLine("        overrides?.Invoke(services);");
+        sb.AppendLine("        return services.BuildServiceProvider(CompositionOptions.Validated);");
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        sb.AppendLine("```");
+        sb.AppendLine("");
+        sb.AppendLine("**2. Folder or class.** A base class holds the container of the running test. Override");
+        sb.AppendLine("`ConfigureServices` in a folder's base class or in one test class, calling base first:");
         sb.AppendLine("");
         sb.AppendLine("```csharp");
         sb.AppendLine("public abstract class TestBase {");
@@ -959,10 +1184,7 @@
         sb.AppendLine("    [TestInitialize] public void Initialize() => BuildProvider(null);");
         sb.AppendLine("    [TestCleanup]    public void Teardown()   => ReleaseProvider();");
         sb.AppendLine("");
-        sb.AppendLine("    /// Suite-wide registrations. Derived classes call base first, then layer their own.");
-        sb.AppendLine("    protected virtual void ConfigureServices(IServiceCollection services) {");
-        sb.AppendLine("        " + entryNamespace + ".ServiceCollectionExtensions.AddRegistrations(services);");
-        sb.AppendLine("    }");
+        sb.AppendLine("    protected virtual void ConfigureServices(IServiceCollection services) { }");
         sb.AppendLine("");
         sb.AppendLine("    protected void RebuildProviderWithOverrides(Action<IServiceCollection> overrides) {");
         sb.AppendLine("        ReleaseProvider();");
@@ -970,11 +1192,10 @@
         sb.AppendLine("    }");
         sb.AppendLine("");
         sb.AppendLine("    private void BuildProvider(Action<IServiceCollection>? overrides) {");
-        sb.AppendLine("        var services = new ServiceCollection();");
-        sb.AppendLine("        ConfigureServices(services);");
-        sb.AppendLine("        overrides?.Invoke(services);");
-        sb.AppendLine("");
-        sb.AppendLine("        Provider = services.BuildServiceProvider();");
+        sb.AppendLine("        Provider = TestDIConfig.BuildProvider(services => {");
+        sb.AppendLine("            ConfigureServices(services);");
+        sb.AppendLine("            overrides?.Invoke(services);");
+        sb.AppendLine("        });");
         sb.AppendLine("        _scope = ServiceLocator.UseProvider(Provider);");
         sb.AppendLine("    }");
         sb.AppendLine("");
@@ -989,7 +1210,18 @@
         sb.AppendLine("}");
         sb.AppendLine("```");
         sb.AppendLine("");
-        sb.AppendLine("That disposal order is not obvious until it bites: a service whose `Dispose` touches");
+        sb.AppendLine("**3. One test.** Rebuild the container with a change that only this test sees:");
+        sb.AppendLine("");
+        sb.AppendLine("```csharp");
+        sb.AppendLine("[TestMethod]");
+        sb.AppendLine("public void Report_ShowsTheLastDayOfTheYear() {");
+        sb.AppendLine("    RebuildProviderWithOverrides(services =>");
+        sb.AppendLine("        services.Replace(ServiceDescriptor.Singleton<IClock>(new FixedClock(new DateTime(2026, 12, 31)))));");
+        sb.AppendLine("    // ...");
+        sb.AppendLine("}");
+        sb.AppendLine("```");
+        sb.AppendLine("");
+        sb.AppendLine("The disposal order in the base class is not obvious until it bites: a service whose `Dispose` touches");
         sb.AppendLine("`.Instance` throws during teardown if the scope has already gone.");
         sb.AppendLine("");
         sb.AppendLine("One related trap: a lazy property read from inside `Dispose` **constructs** the object it");
@@ -1008,6 +1240,7 @@
         sb.AppendLine("| `IOverrideRegistrations.g.cs` | `" + infraName + "/DI/` |");
         sb.AppendLine("| `ServiceLocator.g.cs` | `" + infraName + "/DI/` |");
         sb.AppendLine("| `RegistrationScanner.g.cs` | `" + infraName + "/DI/` |");
+        sb.AppendLine("| `CompositionOptions.g.cs` | `" + infraName + "/DI/`, unless hand-written there |");
         sb.AppendLine("| `ServiceCollectionExtensions.g.cs` | every project's `DI/` |");
         sb.AppendLine("");
         sb.AppendLine("Created once, then yours:");

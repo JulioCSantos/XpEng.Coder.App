@@ -1,0 +1,288 @@
+<#@ template language="C#" hostspecific="true" #>
+<#@ assembly name="System.Core" #>
+<#@ assembly name="System.Text.Json" #>
+<#@ assembly name="System.Xml" #>
+<#@ assembly name="System.Xml.Linq" #>
+<#@ assembly name="System.Memory" #>
+<#@ assembly name="Microsoft.CodeAnalysis" #>
+<#@ assembly name="Microsoft.CodeAnalysis.CSharp" #>
+<#@ import namespace="System.Linq" #>
+<#@ import namespace="System.Text" #>
+<#@ import namespace="System.Text.Json" #>
+<#@ import namespace="System.Collections.Generic" #>
+<#@ import namespace="System.IO" #>
+<#@ import namespace="System.Text.RegularExpressions" #>
+<#@ import namespace="System.Xml.Linq" #>
+<#@ import namespace="Microsoft.CodeAnalysis.CSharp" #>
+<#@ import namespace="Microsoft.CodeAnalysis.CSharp.Syntax" #>
+<#@ parameter name="MetadataFilePath" type="System.String" #>
+<#@ parameter name="TargetDirectory" type="System.String" #>
+<#@ include file="../Shared/TemplateLog.ttinclude" #>
+<#@ include file="../Shared/SolutionGraph.ttinclude" #>
+<#@ include file="../Shared/TargetFolders.ttinclude" #>
+<#
+#nullable enable
+    // 1. FILTERING: Exclude Menu components and foundational classes, but ALLOW *.g.cs ViewModels
+    var Filters = new[] {
+        new FileFilterRule {
+            NamePatterns = new[] { "*.cs" },
+            ExcludeNamePatterns = new[] { 
+                "*Menu*.cs",       // Skips MenuRegistry, MenuNode, MenuViewModel, etc.
+                "*.Designer.cs", 
+                "*.Manual.cs",
+                "MainViewModel*.cs", 
+                "BaseViewModel*.cs"
+            },
+            ExcludedBaseTypes = new[] { "DbContext" }
+        }
+    };
+
+    if (string.IsNullOrWhiteSpace(MetadataFilePath) || !File.Exists(MetadataFilePath))
+    {
+        LogError("MetadataFilePath is missing or invalid.", null);
+        return string.Empty;
+    }
+    if (string.IsNullOrWhiteSpace(TargetDirectory))
+    {
+        LogError("TargetDirectory was not provided.", null);
+        return string.Empty;
+    }
+
+    string solutionFilePath = FindSolutionFile(TargetDirectory);
+    if (string.IsNullOrWhiteSpace(solutionFilePath)) return string.Empty;
+
+    BuildSolutionGraph(solutionFilePath);
+    
+    string metadataJson = File.ReadAllText(MetadataFilePath);
+    using var document = JsonDocument.Parse(metadataJson);
+    var root = document.RootElement;
+    
+    if (!Directory.Exists(TargetDirectory)) Directory.CreateDirectory(TargetDirectory);
+
+    string viewsNamespace = ComputeNamespace(TargetDirectory);
+
+    if (!root.TryGetProperty("Files", out var filesElement)) return string.Empty;
+
+    int filesWritten = 0, filesDeleted = 0, skippedCount = 0;
+
+    foreach (var fileEntry in filesElement.EnumerateArray())
+    {
+        string sourceFileName = fileEntry.GetProperty("SourceFileName").GetString()!;
+        string sourceDirectory = fileEntry.GetProperty("SourceDirectory").GetString()!;
+        string changeType = fileEntry.GetProperty("ChangeType").GetString()!;
+
+        if (!ShouldProcess(Filters, $"{sourceFileName}.cs", changeType, () => GetBaseTypesForFile(sourceDirectory, sourceFileName)))
+        {
+            skippedCount++;
+            continue;
+        }
+
+        string sourceFilePath = Path.Combine(sourceDirectory, $"{sourceFileName}.cs");
+        if (!File.Exists(sourceFilePath)) continue;
+
+        string sourceCode = File.ReadAllText(sourceFilePath);
+        var tree = CSharpSyntaxTree.ParseText(sourceCode);
+        var classDecl = tree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>().FirstOrDefault();
+        if (classDecl == null) continue;
+
+        // 2. PARSE CLASS NAME
+        // If the source is "CustomersViewModel", extract "Customers"
+        string className = classDecl.Identifier.Text;
+        string plural = className.EndsWith("ViewModel") 
+            ? className.Substring(0, className.Length - "ViewModel".Length) 
+            : Pluralize(className);
+
+        string viewClassName = $"{plural}View"; 
+        
+        string xamlPath = Path.Combine(TargetDirectory, $"{viewClassName}.xaml");
+        string csPath = Path.Combine(TargetDirectory, $"{viewClassName}.xaml.cs");
+
+        if (changeType == "Deleted")
+        {
+            if (File.Exists(xamlPath)) { File.Delete(xamlPath); filesDeleted++; }
+            if (File.Exists(csPath)) { File.Delete(csPath); filesDeleted++; }
+            continue;
+        }
+
+        // 3. RESOLVE NAMESPACES
+        // Explicitly map to the correct Models project namespace
+        string modelsNamespace = "MILL09.Models";
+        string modelsAssembly = "MILL09.Models";
+
+        // ----------------------------------------------------
+        // GENERATE XAML (.xaml)
+        // ----------------------------------------------------
+        var xamlSb = new StringBuilder();
+        xamlSb.AppendLine("<?xml version=\"1.0\" encoding=\"utf-8\" ?>");
+        xamlSb.AppendLine("<!-- auto-generated by the ViewsProject template -->");
+        xamlSb.AppendLine($"<ContentView xmlns=\"http://schemas.microsoft.com/dotnet/2021/maui\"");
+        xamlSb.AppendLine($"             xmlns:x=\"http://schemas.microsoft.com/winfx/2009/xaml\"");
+        xamlSb.AppendLine($"             xmlns:syncfusion=\"clr-namespace:Syncfusion.Maui.DataGrid;assembly=Syncfusion.Maui.DataGrid\"");
+        xamlSb.AppendLine($"             xmlns:models=\"clr-namespace:{modelsNamespace};assembly={modelsAssembly}\"");
+        xamlSb.AppendLine($"             x:Class=\"{viewsNamespace}.{viewClassName}\">");
+        xamlSb.AppendLine("    <Grid RowDefinitions=\"Auto, *\">");
+        xamlSb.AppendLine($"        <Button Grid.Row=\"0\" Text=\"Load {plural}\"");
+        xamlSb.AppendLine($"                Command=\"{{Binding Load{plural}Command}}\"");
+        xamlSb.AppendLine("                Margin=\"10\" TextColor=\"White\" BackgroundColor=\"#2B579A\">");
+        xamlSb.AppendLine("            <VisualStateManager.VisualStateGroups>");
+        xamlSb.AppendLine("                <VisualStateGroupList>");
+        xamlSb.AppendLine("                    <VisualStateGroup x:Name=\"CommonStates\">");
+        xamlSb.AppendLine("                        <VisualState x:Name=\"Normal\" />");
+        xamlSb.AppendLine("                        <VisualState x:Name=\"PointerOver\">");
+        xamlSb.AppendLine("                            <VisualState.Setters>");
+        xamlSb.AppendLine("                                <Setter Property=\"BackgroundColor\" Value=\"#3E6DB3\" />");
+        xamlSb.AppendLine("                            </VisualState.Setters>");
+        xamlSb.AppendLine("                        </VisualState>");
+        xamlSb.AppendLine("                        <VisualState x:Name=\"Pressed\">");
+        xamlSb.AppendLine("                            <VisualState.Setters>");
+        xamlSb.AppendLine("                                <Setter Property=\"BackgroundColor\" Value=\"#1C3F75\" />");
+        xamlSb.AppendLine("                                <Setter Property=\"Scale\" Value=\"0.98\" />");
+        xamlSb.AppendLine("                            </VisualState.Setters>");
+        xamlSb.AppendLine("                        </VisualState>");
+        xamlSb.AppendLine("                    </VisualStateGroup>");
+        xamlSb.AppendLine("                </VisualStateGroupList>");
+        xamlSb.AppendLine("            </VisualStateManager.VisualStateGroups>");
+        xamlSb.AppendLine("        </Button>");
+        xamlSb.AppendLine();
+        xamlSb.AppendLine("        <syncfusion:SfDataGrid Grid.Row=\"1\" GridLinesVisibility=\"Both\" HeaderGridLinesVisibility=\"Both\"");
+        xamlSb.AppendLine("                AutoGeneratingColumn=\"SfDataGrid_OnAutoGeneratingColumn\" ColumnWidthMode=\"Fill\" RowHeight=\"30\"");
+        xamlSb.AppendLine($"                ItemsSource=\"{{Binding {plural}, Source={{x:Static models:MainModel.Instance}}}}\" />");
+        xamlSb.AppendLine("    </Grid>");
+        xamlSb.AppendLine("</ContentView>");
+
+        File.WriteAllText(xamlPath, xamlSb.ToString());
+        filesWritten++;
+
+        // ----------------------------------------------------
+        // GENERATE C# CODE-BEHIND (.xaml.cs)
+        // ----------------------------------------------------
+        var csSb = new StringBuilder();
+        csSb.AppendLine("// <auto-generated>");
+        csSb.AppendLine($"//     Generated from {sourceFileName}.cs by the ViewsProject template.");
+        csSb.AppendLine("// </auto-generated>");
+        csSb.AppendLine("#nullable enable");
+        csSb.AppendLine();
+        csSb.AppendLine("using Syncfusion.Maui.DataGrid;");
+        csSb.AppendLine();
+        csSb.AppendLine($"namespace {viewsNamespace};");
+        csSb.AppendLine();
+        csSb.AppendLine($"public partial class {viewClassName} : ContentView");
+        csSb.AppendLine("{");
+        csSb.AppendLine($"    public {viewClassName}()");
+        csSb.AppendLine("    {");
+        csSb.AppendLine("        InitializeComponent();");
+        csSb.AppendLine("    }");
+        csSb.AppendLine();
+        csSb.AppendLine("    private void SfDataGrid_OnAutoGeneratingColumn(object? sender, DataGridAutoGeneratingColumnEventArgs e)");
+        csSb.AppendLine("    {");
+        csSb.AppendLine("        // Using a string literal ensures compilation success even if the entity lacks a Rowguid property.");
+        csSb.AppendLine("        if (e.Column.MappingName.Equals(\"Rowguid\", System.StringComparison.OrdinalIgnoreCase))");
+        csSb.AppendLine("        {");
+        csSb.AppendLine("            e.Column.Visible = false;");
+        csSb.AppendLine("        }");
+        csSb.AppendLine("    }");
+        csSb.AppendLine("}");
+
+        File.WriteAllText(csPath, csSb.ToString());
+        filesWritten++;
+    }
+
+    Log("");
+    Log($"Batch complete: {filesWritten} file(s) written, {filesDeleted} deleted, {skippedCount} skipped.");
+    FlushLog(solutionFilePath, TargetDirectory);
+    Write($"Batch complete: {filesWritten} file(s) written, {filesDeleted} deleted.");
+#>
+<#+
+#nullable enable
+    private string TemplateNameFallback { get { return "ViewsProject"; } }
+
+    private string FindSolutionFile(string startDirectory) {
+        var directory = new DirectoryInfo(startDirectory);
+        while (directory != null) {
+            var slnx = directory.GetFiles("*.slnx").FirstOrDefault();
+            if (slnx != null) return slnx.FullName;
+            var sln = directory.GetFiles("*.sln").FirstOrDefault();
+            if (sln != null) return sln.FullName;
+            directory = directory.Parent;
+        }
+        return string.Empty;
+    }
+
+    private string Pluralize(string? word)
+    {
+        if (string.IsNullOrEmpty(word)) return word ?? string.Empty;
+        if (word.EndsWith("y") && word.Length > 1 && !"aeiouAEIOU".Contains(word[word.Length - 2]))
+            return word.Substring(0, word.Length - 1) + "ies";
+        if (word.EndsWith("s") || word.EndsWith("x") || word.EndsWith("z") || word.EndsWith("ch") || word.EndsWith("sh"))
+            return word + "es";
+        return word + "s";
+    }
+
+    private string GetProjectRootNamespace(string targetDirectory)
+    {
+        var dir = new DirectoryInfo(targetDirectory);
+        string? csprojPath = null;
+        while (dir != null)
+        {
+            var found = dir.GetFiles("*.csproj").FirstOrDefault();
+            if (found != null) { csprojPath = found.FullName; break; }
+            dir = dir.Parent;
+        }
+        if (csprojPath == null) return "GeneratedModels";
+
+        var csprojXml = XDocument.Load(csprojPath);
+        string? rootNamespace = csprojXml.Descendants("RootNamespace").FirstOrDefault()?.Value;
+        if (string.IsNullOrWhiteSpace(rootNamespace)) rootNamespace = Path.GetFileNameWithoutExtension(csprojPath);
+        return rootNamespace!;
+    }
+
+    private string ComputeNamespace(string targetDirectory)
+    {
+        var dir = new DirectoryInfo(targetDirectory);
+        string? csprojPath = null, projectDir = null;
+        while (dir != null)
+        {
+            var found = dir.GetFiles("*.csproj").FirstOrDefault();
+            if (found != null) { csprojPath = found.FullName; projectDir = dir.FullName; break; }
+            dir = dir.Parent;
+        }
+        if (csprojPath == null) return "GeneratedViews";
+
+        string rootNamespace = GetProjectRootNamespace(targetDirectory);
+        
+        var relative = targetDirectory.Substring(projectDir!.Length).Trim(Path.DirectorySeparatorChar);
+        if (string.IsNullOrEmpty(relative)) return rootNamespace;
+
+        var segments = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).ToList();
+        var sanitized = segments.Select(s => Regex.Replace(s, @"[^A-Za-z0-9_]", "_")).Select(s => char.IsDigit(s[0]) ? "_" + s : s);
+        return rootNamespace + "." + string.Join(".", sanitized);
+    }
+
+    private sealed class FileFilterRule
+    {
+        public string[]? NamePatterns;
+        public string[]? ExcludeNamePatterns;
+        public string[]? ChangeTypes;
+        public string? RequiredBaseType;
+        public string[]? ExcludedBaseTypes;
+    }
+
+    private bool NameMatches(string fileName, string[]? patterns)
+    {
+        if (patterns == null || patterns.Length == 0) return true;
+        return patterns.Any(p => Regex.IsMatch(fileName, "^" + Regex.Escape(p).Replace("\\*", ".*").Replace("\\?", ".") + "$", RegexOptions.IgnoreCase));
+    }
+
+    private bool RuleMatches(FileFilterRule rule, string fileName, string changeType, Func<List<string>> getBaseTypes)
+    {
+        if (!NameMatches(fileName, rule.NamePatterns)) return false;
+        if (rule.ExcludeNamePatterns != null && NameMatches(fileName, rule.ExcludeNamePatterns)) return false;
+        if (rule.ChangeTypes != null && rule.ChangeTypes.Length > 0 && !rule.ChangeTypes.Contains(changeType, StringComparer.OrdinalIgnoreCase)) return false;
+        return true;
+    }
+
+    private bool ShouldProcess(FileFilterRule[] rules, string fileName, string changeType, Func<List<string>> getBaseTypes)
+        => rules.Any(r => RuleMatches(r, fileName, changeType, getBaseTypes));
+
+    private List<string> GetBaseTypesForFile(string dir, string file) => new List<string>();
+#>

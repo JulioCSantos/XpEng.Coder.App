@@ -225,6 +225,16 @@
         sb.AppendLine($"public partial class {entityName} : ModelEntityBase");
         sb.AppendLine("{");
 
+        // Find all static properties on the source entity (e.g., SqlSchema, SqlTableName)
+        var staticProperties = classDecl.Members.OfType<PropertyDeclarationSyntax>()
+            .Where(p => p.Modifiers.Any(m => m.Text == "static"));
+
+        // Emit them directly into the top of the generated Model class
+        foreach (var staticProp in staticProperties)
+        {
+            sb.AppendLine($"    {staticProp.ToString()}");
+        }
+
         foreach (var (name, type) in scalarProps)
         {
             string fieldName = "_" + char.ToLower(name[0]) + name.Substring(1);

@@ -129,13 +129,23 @@
         
         generatedViewModels.Add(vmClassName);
 
-        // Parse SqlSchema for the MenuRegistry (Default to "dbo" if not found)
+        // FIX: Parse SqlSchema for the MenuRegistry matching the new static property
         string schema = "dbo";
-        var schemaMatch = Regex.Match(sourceCode, @"Schema\s*=\s*\""([^\""]+)\""");
+        var schemaMatch = Regex.Match(sourceCode, @"SqlSchema\s*=>\s*\""([^\""]+)\""");
         if (schemaMatch.Success)
         {
             schema = schemaMatch.Groups[1].Value;
         }
+        else
+        {
+            // Fallback to legacy EF attribute just in case
+            var attrMatch = Regex.Match(sourceCode, @"Schema\s*=\s*\""([^\""]+)\""");
+            if (attrMatch.Success)
+            {
+                schema = attrMatch.Groups[1].Value;
+            }
+        }
+
         if (!entityGroups.ContainsKey(schema)) entityGroups[schema] = new List<string>();
         entityGroups[schema].Add(entityName);
 
@@ -347,7 +357,10 @@ namespace {viewModelsNamespace}
     
     foreach (var kvp in entityGroups.OrderBy(x => x.Key))
     {
-        string schemaVarName = kvp.Key.ToLower() + "Group";
+        // FIX: Remove invalid C# characters from the schema name for the variable
+        string safeVarName = Regex.Replace(kvp.Key, @"[^A-Za-z0-9]", "").ToLower();
+        string schemaVarName = safeVarName + "Group";
+        
         registrySb.AppendLine($"            var {schemaVarName} = new MenuGroupViewModel(\"{kvp.Key}\");");
         foreach (var entity in kvp.Value.OrderBy(x => x))
         {
